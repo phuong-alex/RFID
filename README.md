@@ -1,6 +1,17 @@
-# EPC Check Python — v8.24
+# EPC Check Python — v8.25
 
 Python desktop application for Impinj Speedway R420 tag inventory and sensor-triggered encoding.
+
+## IBAT2000 COM reader test
+
+- Select **IBAT2000 (COM)** from **Reader Select**, set the COM port and baud rate in **Settings**, then connect. The app uses the included IBAT2000 SDK through a 32-bit helper process so the main Python application can remain 64-bit.
+- The IBAT2000 test supports continuous EPC inventory, TID reporting, RSSI display, and manual read confirmation in **Verify** mode. Selecting this reader switches the app to Verify mode.
+- EPC writing, permanent lock, auto encode, GPIO outputs, and GPI trigger support are disabled for IBAT2000 until those SDK operations are validated against the reader.
+- `run_windows.bat` builds the x86 helper with the .NET Framework compiler. Keep `ibat2000_bridge.cs` and `IBAT2000_CTRL.dll` beside `epc_check_python.py`.
+
+## v8.25 changes
+
+- Adds an IBAT2000 COM reader option backed by the uploaded 32-bit vendor SDK. This first test version supports Verify inventory with EPC, TID, RSSI, and manual tag inspection; write, lock, auto encode, and GPIO operations remain unavailable for this reader.
 
 ## v8.24 changes
 

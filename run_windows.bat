@@ -49,6 +49,16 @@ if errorlevel 1 (
   if errorlevel 1 goto dependency_failed
 )
 
+rem Build the 32-bit sidecar required by the IBAT2000 vendor SDK.
+if exist "%~dp0ibat2000_bridge.cs" if exist "%~dp0IBAT2000_CTRL.dll" (
+  if exist "%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe" (
+    "%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe" /nologo /platform:x86 /target:exe /out:"%~dp0ibat2000_bridge.exe" "%~dp0ibat2000_bridge.cs"
+    if errorlevel 1 echo IBAT2000 bridge build failed. Impinj mode will still work.
+  ) else (
+    echo .NET Framework compiler not found. IBAT2000 mode will be unavailable; Impinj mode will still work.
+  )
+)
+
 python epc_check_python.py
 goto end
 

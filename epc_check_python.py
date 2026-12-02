@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 from collections import Counter
 from html.parser import HTMLParser
+import json
 import logging
 from logging.handlers import RotatingFileHandler
 import re
@@ -20,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from threading import Lock
+from threading import Lock, Thread
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -178,7 +179,10 @@ class WorkOrderStore:
 
 @dataclass
 class ReaderSettings:
+    reader_type: str = "impinj"
     ip: str = "192.168.116.180"
+    com_port: str = "COM12"
+    com_baud_rate: int = 115200
     antennas: tuple[int, ...] = (1,)
     tx_power_dbm: float = 16.0
     sensitivity_dbm: int = -63
@@ -1110,6 +1114,140 @@ class ReaderWorker:
             self.client = None
 
 
+class IBAT2000ReaderWorker:
+    """32-bit vendor SDK bridge for IBAT2000 COM readers. Verify/inventory only."""
+
+    supports_gpio = False
+    supports_encode = False
+
+    def __init__(self, settings: ReaderSettings, signals: ReaderSignals):
+        self.settings = settings
+        self.signals = signals
+        self.client: subprocess.Popen[str] | None = None
+        self._process_lock = Lock()
+        self._latest: dict[str, Any] | None = None
+        self._stopping = False
+
+    def connect_and_inventory(self) -> None:
+        bridge = Path(__file__).resolve().with_name("ibat2000_bridge.exe")
+        dll = Path(__file__).resolve().with_name("IBAT2000_CTRL.dll")
+        if not bridge.exists():
+            self.signals.status.emit(
+                "Connection error: IBAT2000 bridge is missing. Run run_windows.bat to build it.", False
+            )
+            return
+        if not dll.exists():
+            self.signals.status.emit(
+                "Connection error: IBAT2000_CTRL.dll is missing beside the application.", False
+            )
+            return
+        try:
+            self.client = subprocess.Popen(
+                [str(bridge), self.settings.com_port, str(self.settings.com_baud_rate)],
+                cwd=str(bridge.parent), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert self.client.stdout is not None
+            connected = False
+            for line in self.client.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    LOG.info("IBAT2000 bridge: %s", line)
+                    continue
+                kind = message.get("type")
+                if kind == "status":
+                    ok = bool(message.get("connected"))
+                    connected = connected or ok
+                    self.signals.status.emit(str(message.get("message", "IBAT2000 status")), ok)
+                    if not ok:
+                        break
+                elif kind == "tag":
+                    report = {
+                        "epc": str(message.get("epc", "")),
+                        "tid": str(message.get("tid", "")),
+                        "rssi": str(message.get("rssi", "")),
+                        "seen_count": int(message.get("seen_count", 1)),
+                        "received_at": float(message.get("received_at", time.time())),
+                        "last_seen": str(message.get("last_seen", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))),
+                        "antenna": int(message.get("antenna", 0)),
+                    }
+                    self._latest = report
+                    self.signals.tag.emit(report)
+            if self.client and self.client.poll() is None and not self._stopping:
+                self.signals.status.emit("Disconnected", False)
+            elif not connected and not self._stopping and self.client:
+                code = self.client.poll()
+                self.signals.status.emit(f"Connection error: IBAT2000 bridge exited ({code}).", False)
+        except Exception as exc:
+            LOG.exception("IBAT2000 connection failed")
+            self.signals.status.emit(f"Connection error: {exc}", False)
+
+    def _send(self, command: str) -> None:
+        process = self.client
+        if process is None or process.poll() is not None or process.stdin is None:
+            raise RuntimeError("IBAT2000 reader is not connected.")
+        with self._process_lock:
+            process.stdin.write(command + "\n")
+            process.stdin.flush()
+
+    def pause_inventory(self) -> None:
+        if self.client is not None and self.client.poll() is None:
+            self._send("pause")
+
+    def resume_inventory(self) -> None:
+        if self.client is not None and self.client.poll() is None:
+            self._send("resume")
+
+    def disarm_single_tag_capture(self) -> None:
+        return
+
+    def arm_single_tag_capture(self, required_epcs: list[str] | None = None) -> None:
+        return
+
+    def set_known_tids(self, tids: list[str]) -> None:
+        return
+
+    def begin_manual_tid_read(self, current_epc: str) -> None:
+        latest = self._latest
+        if not latest or latest.get("epc") != current_epc or not latest.get("tid"):
+            raise RuntimeError("No recent TID was returned by the IBAT2000 inventory. Present the tag and retry.")
+        result = {"success": True, "tid": latest["tid"], "result": 0, "attempts": 1}
+        Thread(target=lambda: self.signals.manual_read.emit(result), daemon=True).start()
+
+    def begin_encode(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("IBAT2000 mode currently supports Verify/inventory only. EPC write and GPIO control are not enabled yet.")
+
+    def set_gpo(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("GPIO control is not enabled for IBAT2000 mode yet.")
+
+    def set_gpos(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("GPIO control is not enabled for IBAT2000 mode yet.")
+
+    def stop(self) -> None:
+        self._stopping = True
+        process = self.client
+        self.client = None
+        if process is None:
+            return
+        try:
+            if process.poll() is None and process.stdin is not None:
+                with self._process_lock:
+                    process.stdin.write("quit\n")
+                    process.stdin.flush()
+                process.wait(timeout=3)
+        except Exception:
+            try:
+                process.terminate()
+                process.wait(timeout=2)
+            except Exception:
+                process.kill()
+
+
 class HttpBatchWorker(QThread):
     """Submit each article row to the label service and save its response."""
 
@@ -1363,6 +1501,11 @@ class SettingsDialog(QDialog):
         self.model = QComboBox()
         self.model.addItems(["R420", "R220"])
         self.ip = QLineEdit(settings.ip)
+        self.com_port = QLineEdit(settings.com_port)
+        self.com_port.setPlaceholderText("COM12")
+        self.com_baud_rate = QComboBox()
+        self.com_baud_rate.addItems(["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"])
+        self.com_baud_rate.setCurrentText(str(settings.com_baud_rate))
         self.power = QComboBox()
         self.power.addItems([str(n) for n in range(10, 31)])
         self.power.setCurrentText(str(int(settings.tx_power_dbm)))
@@ -1387,6 +1530,11 @@ class SettingsDialog(QDialog):
             antenna_layout.addWidget(check)
         reader_form.addRow("ReaderMode", self.model)
         reader_form.addRow("ReaderIP", self.ip)
+        reader_form.addRow("IBAT2000 COM port", self.com_port)
+        reader_form.addRow("IBAT2000 baud rate", self.com_baud_rate)
+        ibat_note = QLabel("IBAT2000 test uses the vendor 32-bit SDK bridge. This build supports inventory/Verify and manual EPC/TID/RSSI inspection. Auto Encode, writing, and GPIO controls are disabled for IBAT2000.")
+        ibat_note.setWordWrap(True)
+        reader_form.addRow(ibat_note)
         reader_form.addRow("AntennaNum", antenna_row)
         reader_form.addRow("AntennaPower (dBm)", self.power)
         reader_form.addRow("Sensitivity (dBm)", self.sensitivity)
@@ -1568,6 +1716,9 @@ class SettingsDialog(QDialog):
             frequency = 1
         return ReaderSettings(
             ip=self.ip.text().strip(),
+            reader_type=self.settings.reader_type,
+            com_port=self.com_port.text().strip(),
+            com_baud_rate=int(self.com_baud_rate.currentText()),
             antennas=antennas or (1,),
             tx_power_dbm=float(self.power.currentText()),
             sensitivity_dbm=int(self.sensitivity.currentText()),
@@ -1682,6 +1833,7 @@ class MainWindow(QMainWindow):
         self.mix_total = 0
         self.qualified_total = 0
         self._build_ui()
+        self._reader_select_changed(self.reader_select.currentIndex())
         self.refresh_workorders()
         self._log_auto_event("APP_START", log_path=str(self.log_path))
 
@@ -1738,7 +1890,10 @@ class MainWindow(QMainWindow):
                 q.setValue("sensor_rearm_logic_version", 1)
                 q.setValue("sensor_rearm_delay_ms", sensor_rearm_delay_ms)
             return ReaderSettings(
+                reader_type=str(q.value("reader_type", defaults.reader_type)),
                 ip=str(q.value("ip", defaults.ip)), antennas=antennas,
+                com_port=str(q.value("com_port", defaults.com_port)),
+                com_baud_rate=int(q.value("com_baud_rate", defaults.com_baud_rate)),
                 tx_power_dbm=float(q.value("tx_power_dbm", defaults.tx_power_dbm)),
                 sensitivity_dbm=int(q.value("sensitivity_dbm", defaults.sensitivity_dbm)),
                 trigger_duration=int(q.value("trigger_duration", defaults.trigger_duration)),
@@ -1804,8 +1959,11 @@ class MainWindow(QMainWindow):
         self.connection_led = QLabel("●")
         self.connection_led.setStyleSheet("color:#999;font-size:22px")
         self.reader_select = QComboBox()
-        self.reader_select.addItem("Impinj")
-        self.reader_select.setEnabled(False)
+        self.reader_select.addItem("Impinj Speedway (LLRP)", "impinj")
+        self.reader_select.addItem("IBAT2000 (COM)", "ibat2000")
+        reader_index = self.reader_select.findData(self.settings.reader_type)
+        self.reader_select.setCurrentIndex(reader_index if reader_index >= 0 else 0)
+        self.reader_select.currentIndexChanged.connect(self._reader_select_changed)
         top_row.addWidget(self.connection_led)
         top_row.addWidget(QLabel("Reader Select"))
         top_row.addWidget(self.reader_select, 1)
@@ -2264,23 +2422,54 @@ class MainWindow(QMainWindow):
             self._save_settings()
             self.statusBar().showMessage(f"Saved reader settings for {self.settings.ip}", 5000)
 
+    def _reader_select_changed(self, _index: int) -> None:
+        if self.worker is not None:
+            return
+        self.settings.reader_type = str(self.reader_select.currentData() or "impinj")
+        self._save_settings()
+        is_ibat = self.settings.reader_type == "ibat2000"
+        if hasattr(self, "mode_combo"):
+            self.mode_combo.model().item(0).setEnabled(not is_ibat)
+            if is_ibat and self.mode_combo.currentData() != "verify":
+                self.mode_combo.setCurrentIndex(self.mode_combo.findData("verify"))
+        if is_ibat:
+            self.serial_label.setText(f"Reader: IBAT2000 SDK / {self.settings.com_port} @ {self.settings.com_baud_rate}")
+        else:
+            self.serial_label.setText("Reader: Speedway R420 / LLRP")
+
     def start_reading(self) -> None:
         if self.worker is not None:
             return
-        if not self.settings.ip:
-            QMessageBox.warning(self, "Missing IP", "Enter the R420 IP address in Settings.")
-            return
-        self.worker = ReaderWorker(self.settings, self.signals)
+        if self.settings.reader_type == "ibat2000":
+            if not self.settings.com_port.strip():
+                QMessageBox.warning(self, "Missing COM Port", "Enter the IBAT2000 COM port in Settings, for example COM12.")
+                return
+            if self.mode_combo.currentData() != "verify":
+                QMessageBox.information(
+                    self, "IBAT2000 Verify Mode",
+                    "This IBAT2000 test build supports inventory and Verify only. The app will switch to Verify mode; EPC writing, Auto Encode, and GPIO outputs are not enabled for this reader yet.",
+                )
+                self.mode_combo.setCurrentIndex(self.mode_combo.findData("verify"))
+            self.worker = IBAT2000ReaderWorker(self.settings, self.signals)
+            self.serial_label.setText(f"Reader: IBAT2000 SDK / {self.settings.com_port} @ {self.settings.com_baud_rate}")
+            connect_message = f"Connecting to IBAT2000 · {self.settings.com_port} @ {self.settings.com_baud_rate}"
+        else:
+            if not self.settings.ip:
+                QMessageBox.warning(self, "Missing IP", "Enter the R420 IP address in Settings.")
+                return
+            self.worker = ReaderWorker(self.settings, self.signals)
+            self.serial_label.setText("Reader: Speedway R420 / LLRP")
+            connect_message = f"Connecting · {self.settings.ip}"
         self.start_button.setEnabled(False)
         self.auto_encode_check.setEnabled(False)
+        self.reader_select.setEnabled(False)
         self.stop_button.setEnabled(True)
-        self.signals.status.emit(f"Connecting · {self.settings.ip}", False)
-        from threading import Thread
+        self.signals.status.emit(connect_message, False)
         Thread(target=self.worker.connect_and_inventory, daemon=True, name="reader-connect").start()
 
     def stop_reading(self) -> None:
         worker = self.worker
-        if worker is not None and worker.client is not None:
+        if worker is not None and worker.client is not None and getattr(worker, "supports_gpio", True):
             try:
                 for timer in self._gpo_pulse_timers.values():
                     timer.stop()
@@ -2308,6 +2497,7 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(True)
         self.auto_encode_check.setEnabled(False)
         self.stop_button.setEnabled(False)
+        self.reader_select.setEnabled(True)
         self.on_reader_status("Stopped", False)
 
     def on_reader_status(self, text: str, connected: bool) -> None:
@@ -2320,17 +2510,23 @@ class MainWindow(QMainWindow):
             self._set_out2_test_state(False)
         can_test = (
             connected and self.worker is not None and self.worker.client is not None
+            and getattr(self.worker, "supports_gpio", True)
             and not self.auto_encode_check.isChecked() and not self._auto_encoding_in_progress
         )
         self.out1_test_button.setEnabled(can_test)
         self.out2_test_button.setEnabled(can_test)
-        self.manual_read_button.setEnabled(can_test and not self._manual_read_timer.isActive())
+        manual_read_available = (
+            connected and self.worker is not None and self.worker.client is not None
+            and not self.auto_encode_check.isChecked() and not self._auto_encoding_in_progress
+        )
+        self.manual_read_button.setEnabled(manual_read_available and not self._manual_read_timer.isActive())
         self.start_button.setEnabled(not connected and self.worker is None)
-        self.auto_encode_check.setEnabled(connected and self.worker is not None and self.worker.client is not None)
+        self.auto_encode_check.setEnabled(connected and self.worker is not None and self.worker.client is not None and getattr(self.worker, "supports_encode", True))
         if text.startswith("Connection error:"):
             self.start_button.setEnabled(True)
             self.auto_encode_check.setEnabled(False)
             self.stop_button.setEnabled(False)
+            self.reader_select.setEnabled(True)
             self.worker = None
         self.statusBar().showMessage(text, 8000 if not connected else 0)
 
@@ -2347,7 +2543,7 @@ class MainWindow(QMainWindow):
             return
         if self.auto_encode_check.isChecked():
             return
-        if self.mode_combo.currentData() == "verify":
+        if self.mode_combo.currentData() == "verify" and self.settings.reader_type != "ibat2000":
             self._latest_tag_report = snapshot
             return
         # With a Work Order active, keep the table as its ledger. The EPC
@@ -2379,6 +2575,8 @@ class MainWindow(QMainWindow):
         if not status_text.startswith("ENCODED"):
             self.table.setItem(row, 6, QTableWidgetItem(report["rssi"]))
             self.table.setItem(row, 7, QTableWidgetItem(report["last_seen"]))
+            if self.settings.reader_type == "ibat2000" and report.get("tid"):
+                self.table.setItem(row, 3, QTableWidgetItem(str(report["tid"])))
         self.table.scrollToBottom()
         self._refresh_counters()
         self._latest_tag_report = (epc, self.rows.get(epc, row), received_at,
