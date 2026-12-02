@@ -167,6 +167,11 @@ internal static class Ibat2000Bridge
                         IntPtr item = IntPtr.Add(buffer, i * tagSize);
                         TagInfo tag = (TagInfo)Marshal.PtrToStructure(item, typeof(TagInfo));
                         string epc = Hex(tag.tagData, tag.dataLength);
+                        // The IBAT2000 SDK includes the EPC Protocol Control
+                        // word (0x3000) at the start of tagData. It is metadata,
+                        // not part of the EPC sent to the application.
+                        if (epc.StartsWith("3000", StringComparison.Ordinal))
+                            epc = epc.Substring(4);
                         string tid = Hex(tag.tidData, tag.tidLength);
                         if (epc.Length == 0) continue;
                         string lastSeen = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
